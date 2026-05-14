@@ -711,7 +711,16 @@ async def start_pipeline(req: PipelineStartRequest):
 
         # 启动 H.264 编码器（从 pipeline stdout 读 raw 帧 → ffmpeg → fMP4）
         h264_fps = int(req.target_fps) if req.target_fps > 0 else 15
-        asyncio.create_task(_start_h264_reader(task_id, process, pipe_w, pipe_h, fps=h264_fps))
+        logger.info("[Pipeline %s] 即将启动 H264 reader: pipe=%dx%d, fps=%d, process.stdout=%s",
+                     task_id, pipe_w, pipe_h, h264_fps, type(process.stdout).__name__ if process.stdout else "None")
+
+        async def _run_h264_reader():
+            try:
+                await _start_h264_reader(task_id, process, pipe_w, pipe_h, fps=h264_fps)
+            except Exception as e:
+                logger.error("[Pipeline %s] _start_h264_reader 异常: %s", task_id, e, exc_info=True)
+
+        asyncio.create_task(_run_h264_reader())
 
         asyncio.create_task(_wait_pipeline(task_id, process, sem))
 
