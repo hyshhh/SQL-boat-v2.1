@@ -1078,8 +1078,10 @@ async def _start_h264_reader(task_id: str, process: asyncio.subprocess.Process, 
         async def feed_frames():
             """从 pipeline stdout 读 raw 帧 → ffmpeg stdin
 
-            readexactly 一次读完整帧（2.7MB@640x480），避免多次 read 拼接
-            带来的异步调度延迟。进程被杀时 IncompleteReadError 由 except 捕获。
+            不调用 drain()：drain() 在 ffmpeg 编码慢时阻塞事件循环，导致
+            WebSocket 心跳超时 → 前端定格。去掉 drain 后由 OS pipe 天然背压：
+            pipeline 写满 pipe buffer 自动阻塞，feed_frames 被 pipeline 产出速度
+            限制在 ~15fps，asyncio 写缓冲最大增长 ≈ 1 帧（2.7MB）。
             """
             nonlocal running
             try:
@@ -1087,7 +1089,8 @@ async def _start_h264_reader(task_id: str, process: asyncio.subprocess.Process, 
                     data = await process.stdout.readexactly(frame_size)
                     if ffmpeg_proc.stdin and not ffmpeg_proc.stdin.is_closing():
                         ffmpeg_proc.stdin.write(data)
-                        await ffmpeg_proc.stdin.drain()
+                        # 不 drain — OS pipe 背压 + pipeline 产出限速，缓冲不会无限增长
+                        await asyncio.sleep(0)  # yield 给事件循环
                         async with _state_lock:
                             stream = _h264_streams.get(task_id)
                             if stream:
