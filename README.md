@@ -1,4 +1,4 @@
-# 🚢 SQL-boat-v2 — 智能船只舷号识别系统
+# 🚢 SQL-boat-v2.1 — 智能船只舷号识别系统
 
 [![Python](https://img.shields.io/badge/Python-≥3.10-blue?logo=python)](https://python.org)
 [![FastAPI](https://img.shields.io/badge/FastAPI-0.104+-009688?logo=fastapi)](https://fastapi.tiangolo.com)
@@ -6,6 +6,8 @@
 [![License](https://img.shields.io/badge/License-MIT-green)](LICENSE)
 
 基于 **LangChain + YOLO + Qwen VLM** 的智能船只舷号识别与管理系统。支持从图片/视频/摄像头实时识别船体舷号，自动入库，并提供完整的 Web 管理界面。
+
+> 仓库地址：https://github.com/hyshhh/SQL-boat-v2.1
 
 ---
 
@@ -67,7 +69,7 @@ SQL-boat-v2/
 │   └── sql_source.py        # SQLite 数据源实现
 ├── agent/                   # Agent 模块（待扩展）
 ├── cli/                     # CLI 模块（待扩展）
-├── pipeline/                # 视频处理流水线（待扩展）
+├── pipeline/                # 视频处理流水线（YOLO + VLM + 追踪）
 ├── tools/                   # 工具模块（待扩展）
 └── web/
     ├── app.py               # FastAPI 应用入口
@@ -138,7 +140,8 @@ web:
 python -m web
 
 # 方式二：uvicorn 启动（支持热重载）
-uvicorn web.app:app --host 0.0.0.0 --port 8000 --reload
+# 必须加 --ws-ping-interval 0，否则推流时 WebSocket 会因心跳超时断开
+uvicorn web.app:app --host 0.0.0.0 --port 8000 --ws-ping-interval 0 --reload
 ```
 
 浏览器访问 `http://localhost:8000` 即可使用。
@@ -169,8 +172,10 @@ uvicorn web.app:app --host 0.0.0.0 --port 8000 --reload
 3. 从列表中选择视频，配置选项：
    - **Agent 模式**：启用 LangChain Agent 增强识别
    - **并发模式**：多帧并行处理，提升速度
-4. 点击 **▶ 开始处理**，等待 Pipeline 完成
-5. 处理完成后可对比播放原始视频和结果视频
+   - **pipe 缩放**：对输出帧做 INTER_AREA 下采样（0.2x~1.0x），降低传输带宽，解决高分辨率卡顿
+4. 点击 **▶ 开始处理**，实时 H.264 推流播放
+5. 视频下方显示 **识别日志**（弦号 + 匹配结果），绿色=精确匹配，黄色=语义匹配，红色=未命中，支持自动清空（可配置秒数）
+6. 处理完成后可对比播放原始视频和结果视频
 
 ### 摄像头 Demo
 
@@ -214,6 +219,7 @@ uvicorn web.app:app --host 0.0.0.0 --port 8000 --reload
 | `GET` | `/api/pipeline/outputs` | 获取输出视频列表 |
 | `GET` | `/api/pipeline/outputs/{filename}` | 下载输出视频 |
 | `DELETE` | `/api/pipeline/tasks/clear` | 清除历史任务 |
+| `GET` | `/api/pipeline/logs/{task_id}` | 获取识别日志（增量轮询，`?since=N`） |
 
 > 详细的 API 文档启动后访问 `http://localhost:8000/docs`（Swagger UI）。
 
@@ -235,6 +241,20 @@ uvicorn web.app:app --host 0.0.0.0 --port 8000 --reload
 | `pipeline` | 视频处理流水线参数（YOLO、追踪器、并发等） |
 
 配置优先级：`config.yaml` > 内置默认值。支持深层合并，只需覆盖需要修改的字段。
+
+---
+
+## 📋 v2.1 变更
+
+相比 v2.0 的主要改进：
+
+| 改动 | 说明 |
+|------|------|
+| **pipe 缩放** | 前端滑块控制 `pipe_scale`（0.2x~1.0x），Pipeline 用 `cv2.resize(INTER_AREA)` 对输出帧下采样，大幅降低 pipe 传输带宽 |
+| **识别日志** | 视频下方实时显示 VLM 识别结果（弦号+匹配类型），绿字=精确匹配、黄字=语义匹配、红字=未命中，支持自动清空 |
+| **drain 修复** | 移除 `feed_frames` 中的 `await drain()`，改由 OS pipe 天然背压，解决推流 40s 后前端卡顿问题 |
+| **ws 心跳** | 启动命令必须加 `--ws-ping-interval 0`，禁用 websockets 内置心跳，防止推流时连接断开 |
+| **新 API** | `GET /api/pipeline/logs/{task_id}?since=N` — 增量获取识别日志 |
 
 ---
 
