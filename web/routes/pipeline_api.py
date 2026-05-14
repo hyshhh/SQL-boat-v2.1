@@ -1049,6 +1049,8 @@ async def _start_h264_reader(task_id: str, process: asyncio.subprocess.Process, 
         # 从 pipeline stdout 读取 raw 帧，喂给 ffmpeg
         loop = asyncio.get_event_loop()
 
+        logger.info("[H264 %s] 启动 ffmpeg: %dx%d, frame_size=%d, fps=%d", task_id, w, h, w * h * 3, fps)
+
         # 启动 ffmpeg
         ffmpeg_proc = await asyncio.create_subprocess_exec(
             *ffmpeg_args,
@@ -1058,6 +1060,8 @@ async def _start_h264_reader(task_id: str, process: asyncio.subprocess.Process, 
         )
         async with _state_lock:
             _h264_streams[task_id]["ffmpeg"] = ffmpeg_proc
+
+        logger.info("[H264 %s] ffmpeg 已启动 (pid=%d)，等待 pipeline 输出帧...", task_id, ffmpeg_proc.pid)
 
         frame_size = w * h * 3
         running = True
@@ -1076,41 +1080,42 @@ async def _start_h264_reader(task_id: str, process: asyncio.subprocess.Process, 
                 pass
 
         async def feed_frames():
-            """从 pipeline stdout 读 raw 帧 → ffmpeg stdin
-
-            不调用 drain()：drain() 在 ffmpeg 编码慢时阻塞事件循环，导致
-            WebSocket 心跳超时 → 前端定格。去掉 drain 后由 OS pipe 天然背压：
-            pipeline 写满 pipe buffer 自动阻塞，feed_frames 被 pipeline 产出速度
-            限制在 ~15fps，asyncio 写缓冲最大增长 ≈ 1 帧（2.7MB）。
-            """
+            """从 pipeline stdout 读 raw 帧 → ffmpeg stdin"""
             nonlocal running
             try:
                 while running:
                     data = await process.stdout.readexactly(frame_size)
                     if ffmpeg_proc.stdin and not ffmpeg_proc.stdin.is_closing():
                         ffmpeg_proc.stdin.write(data)
-                        # 不 drain — OS pipe 背压 + pipeline 产出限速，缓冲不会无限增长
-                        await asyncio.sleep(0)  # yield 给事件循环
+                        await asyncio.sleep(0)
                         async with _state_lock:
                             stream = _h264_streams.get(task_id)
                             if stream:
                                 stream["frames_fed"] += 1
+                                cnt = stream["frames_fed"]
+                                if cnt <= 3 or cnt % 30 == 0:
+                                    logger.info("[H264 %s] feed_frames: 第 %d 帧", task_id, cnt)
                     else:
+                        logger.warning("[H264 %s] ffmpeg stdin 已关闭，停止喂帧", task_id)
                         break
-            except (asyncio.IncompleteReadError, BrokenPipeError, OSError):
-                pass
+            except asyncio.IncompleteReadError:
+                logger.info("[H264 %s] pipeline stdout EOF（IncompleteRead）", task_id)
+            except (BrokenPipeError, OSError) as e:
+                logger.warning("[H264 %s] feed_frames 异常: %s", task_id, e)
             finally:
                 running = False
                 if ffmpeg_proc.stdin and not ffmpeg_proc.stdin.is_closing():
                     ffmpeg_proc.stdin.close()
+                logger.info("[H264 %s] feed_frames 结束", task_id)
 
         async def read_ffmpeg_output():
             """从 ffmpeg stdout 读取 fMP4 数据，解析 box 并广播"""
             nonlocal box_buffer, init_sent, running
             try:
                 while running:
-                    chunk = await ffmpeg_proc.stdout.read(262144)  # 256KB buffer
+                    chunk = await ffmpeg_proc.stdout.read(262144)
                     if not chunk:
+                        logger.info("[H264 %s] ffmpeg stdout EOF", task_id)
                         break
                     box_buffer += chunk
                     # 解析 fMP4 box，合并 moof+mdat 为完整 fragment
@@ -1126,6 +1131,7 @@ async def _start_h264_reader(task_id: str, process: asyncio.subprocess.Process, 
                             # 初始化段（codec info）
                             async with _state_lock:
                                 _h264_streams[task_id]["init_segment"] = box_data
+                            logger.info("[H264 %s] 收到 moov (%d bytes)，广播 init segment", task_id, len(box_data))
                             await _broadcast_h264(task_id, b"\x01" + len(box_data).to_bytes(4, "big") + box_data)
                         elif box_type == b"moof":
                             # 媒体段头部，等 mdat 拼接后一起发
@@ -1136,7 +1142,10 @@ async def _start_h264_reader(task_id: str, process: asyncio.subprocess.Process, 
                             _pending_moof = None
                             async with _state_lock:
                                 stream = _h264_streams[task_id]
+                                seg_count = len(stream["latest_segments"])
                                 stream["latest_segments"].append(fragment)
+                                if seg_count < 3:
+                                    logger.info("[H264 %s] 第 %d 个 fragment (%d bytes)", task_id, seg_count + 1, len(fragment))
                                 if len(stream["latest_segments"]) > stream["max_segments"]:
                                     stream["latest_segments"] = stream["latest_segments"][-stream["max_segments"]:]
                             await _broadcast_h264(task_id, b"\x02" + len(fragment).to_bytes(4, "big") + fragment)
@@ -1283,9 +1292,13 @@ async def ws_h264_stream(websocket: WebSocket, task_id: str):
     async with _state_lock:
         stream = _h264_streams.get(task_id)
         if not stream:
+            logger.warning("[H264 WS %s] 推流未就绪，关闭连接", task_id)
             await websocket.close(code=4004, reason="推流未就绪")
             return
         stream["viewers"].add(websocket)
+        init_seg = stream.get("init_segment")
+        logger.info("[H264 WS %s] 观众已连接，init_segment=%s, latest_segments=%d",
+                     task_id, "有" if init_seg else "无", len(stream.get("latest_segments", [])))
         # 创建此观众的独立队列和发送任务
         q: asyncio.Queue = asyncio.Queue(maxsize=10)
         stream["viewer_queues"][websocket] = q
